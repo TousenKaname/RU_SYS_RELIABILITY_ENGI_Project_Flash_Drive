@@ -54,7 +54,10 @@ src/flashrel/
   export.py, xlsx.py     life table, Excel workbook, ZIP
   platform/              windows (ctypes + PowerShell), posix (development), sim (simulated drives)
 launcher/                Start/Stop .bat files and README_先读我.txt of the package
-tools/                   make_assignment.py (randomized plan), build_package.py (Windows package)
+tools/                   make_assignment.py (randomized plan), build_package.py (Windows package),
+                         make_results.py (numbers, tables, figures of the final report from
+                         data/run2_fall2026b and run 1; writes ../Project/results2/),
+                         report_figures.py (the report figures in one IEEE style, Times 8 pt)
 tests/                   67 tests: exFAT on run-1 dumps, engine faults, worker and controller end to end
 data/run1_fall2026/      the raw records of run 1 (for the pooled analysis)
 ```
