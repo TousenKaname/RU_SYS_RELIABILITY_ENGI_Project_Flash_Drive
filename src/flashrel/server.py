@@ -31,7 +31,7 @@ class RigHTTPServer(ThreadingHTTPServer):
     # fallback to the next free port would never happen.
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
-JOB_KINDS = {"enroll", "selftest", "posttest", "recheck", "portcheck", "retire", "checks", "fix", "undo",
+JOB_KINDS = {"enroll", "enroll_all", "autoplan", "selftest", "posttest", "recheck", "portcheck", "retire", "checks", "fix", "undo",
              "inventory", "export", "summary", "sim_unplug", "sim_replug", "sim_hub", "sim_enroll_all",
              "sim_move"}
 

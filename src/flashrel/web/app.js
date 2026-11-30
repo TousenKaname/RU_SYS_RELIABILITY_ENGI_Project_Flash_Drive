@@ -216,7 +216,7 @@ function portCard(slot) {
   if (d.recoveries) extra.push(`<span class="warn">D2×${d.recoveries}</span>`);
   if (d.slow && d.slow.length) extra.push(`<span class="warn">D1</span>`);
   if (d.present === false && d.enrolled && !["failed", "attention", "censored"].includes(d.status)) extra.push(`<span class="bad">missing</span>`);
-  return `<div class="port ${v.cls}" style="--gc:${gc}" data-drive="${esc(d.id)}" title="${esc(d.id)} · click for details">
+  return `<div class="port ${v.cls}" style="--gc:${gc}" data-drive="${esc(d.id)}" title="${esc(d.id)}${d.port_chain ? " · path in hub " + esc(d.port_chain) : ""} · click for details">
     <div class="row1"><span class="led ${v.pulse ? "pulse" : ""}" style="background:${v.color};--lc:${v.color}"></span>P${slot.port}<span class="chip">${esc(g)}</span></div>
     <div class="id">${esc(d.id)}</div>${body}<div class="health">${sent}${extra.join("")}</div></div>`;
 }
@@ -502,6 +502,67 @@ function checkRow(c) {
   const fix = c.fix ? `<button class="btn small" data-fix="${esc(c.id)}">${esc(c.fix)}</button>` : "";
   return `<div class="check ${esc(c.status)}"><span class="ic">${ic}</span><div><div class="tt">${esc(c.title)}</div><div class="dd">${esc(c.detail)}</div></div>${fix}</div>`;
 }
+/* One click: the rig reads what every plugged-in stick is and where it sits, shows the plan,
+   and after one confirmation formats and enrolls them all. */
+let autoBusy = false;
+async function waitJob(id) {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1000));
+    let st;
+    try { st = await getJSON("/api/state"); } catch (e) { continue; }
+    const j = (st.jobs || []).find((x) => x.id === id);
+    if (!j) throw new Error("the job was lost");
+    if (j.status === "done") return j.result;
+    if (j.status === "error") throw new Error(j.error);
+  }
+}
+function planTable(plan) {
+  const row = (x) => `<tr><td><b>${esc(x.hub)}</b> · ${x.port}</td><td><b>${esc(x.drive || "?")}</b></td><td><span class="dot" style="background:${GCOL(x.group)}"></span>${esc(x.group)}</td>
+    <td>${esc(x.letter ? x.letter + ":" : "—")}</td><td>${fmtGB(x.total)}</td><td>${esc(`${x.vendor || ""} ${x.product || ""}`.trim())}</td><td class="mono">${esc(x.serial || "")}</td>
+    <td>${x.action === "keep" ? `<span class="muted">already enrolled</span>` : `<b style="color:var(--bad)">format + enroll</b>`}</td></tr>`;
+  const hubs = Object.entries(plan.hubs || {}).sort().map(([h, v]) => `hub ${esc(h)}: ${v.sticks} sticks (${Object.entries(v.mix).filter(([, n]) => n).map(([g, n]) => `${n}×${esc(g)}`).join(" + ")})`).join(" &nbsp;·&nbsp; ");
+  return `<p>${hubs}</p>
+    ${(plan.problems || []).length ? `<ul class="problems">${plan.problems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${(plan.warnings || []).length ? `<ul class="warnings">${plan.warnings.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    <div class="table-wrap" style="max-height:46vh;overflow:auto"><table class="tbl"><tr><th>Hub · port</th><th>Becomes</th><th>Group</th><th>Letter</th><th>Size</th><th>Device</th><th>USB serial</th><th></th></tr>${plan.sticks.map(row).join("")}</table></div>
+    ${(plan.skipped || []).length ? `<p class="small" style="margin-top:8px"><b>Left alone (not part of the test):</b></p><ul class="small muted">${plan.skipped.map((x) => `<li>${esc(x.letter ? x.letter + ":" : "no letter")} ${fmtGB(x.total)} ${esc(`${x.vendor || ""} ${x.product || ""}`.trim())} — ${esc(x.reason)}</li>`).join("")}</ul>` : ""}
+    ${(plan.stale || []).length ? `<p class="small muted">Earlier enrollments that no longer match a stick are put aside: ${plan.stale.map(esc).join(", ")}.</p>` : ""}`;
+}
+async function autoEnroll() {
+  if (autoBusy) return;
+  autoBusy = true;
+  try {
+    toast("Reading every USB stick…");
+    const j = await post("/api/job", { kind: "autoplan", args: {} });
+    const plan = await waitJob(j.id);
+    const todo = plan.sticks.filter((x) => x.action !== "keep").length;
+    const blocked = (plan.problems || []).length > 0;
+    const ok = await confirmBox(`Enroll ${plan.sticks.length} sticks`, planTable(plan) +
+      (blocked ? "" : todo ? `<p style="color:var(--bad)"><b>${todo} stick(s) will be formatted: everything on them is erased.</b></p>` : `<p class="muted">Nothing to format; the plan is refreshed.</p>`),
+      blocked ? "Close" : todo ? `Format and enroll ${todo}` : "Apply", !blocked && todo > 0);
+    if (!ok || blocked) return;
+    const run = await post("/api/job", { kind: "enroll_all", args: { expect: plan.sticks.map((x) => [x.guid || x.root, x.drive, x.action]) } });
+    toast("Enrolling… keep every stick plugged in");
+    const res = await waitJob(run.id);
+    toast(`Enrolled ${res.enrolled.length}, kept ${res.kept.length}` + (res.failed.length ? `, FAILED ${res.failed.length}` : ""), res.failed.length ? "err" : "ok");
+    loadSetup();
+  } catch (e) { toast(`auto-enroll: ${e.message}`, "err"); }
+  finally { autoBusy = false; }
+}
+function autoCard() {
+  if (!S.host.can_auto) return "";
+  const run = (S.jobs || []).find((j) => (j.kind === "enroll_all" || j.kind === "autoplan") && (j.status === "queued" || j.status === "running"));
+  const last = (S.jobs || []).filter((j) => j.kind === "enroll_all" && j.status === "done").slice(-1)[0];
+  const lr = last && last.result;
+  return `<div class="next-card"><div class="muted small">one click</div><div class="big">Auto-enroll every plugged-in stick</div>
+    <div class="muted small">Plug all sticks into the two hubs, in any order. The rig tells them apart itself: the run-1 SanDisk sticks by their USB serial number, 16 GB and 8 GB sticks by their size, the hub by the PC port it hangs on. It shows the plan first and formats only after you confirm. A stick plugged into the PC itself, or of another size, is left alone.</div>
+    <div class="btn-row"><button class="btn primary" id="btn-auto" ${run ? "disabled" : ""}>${S.host.plan_source === "auto" ? "Read the sticks again" : "Auto-enroll all sticks"}</button></div>
+    ${run ? `<div class="small" style="margin-top:6px">⏳ ${esc(run.progress || "starting…")}</div>` : ""}
+    ${lr && !run ? `<div class="small" style="margin-top:6px">Last run ${hhmm(last.ended)}: ${lr.enrolled.length} enrolled, ${lr.kept.length} kept` +
+      (lr.failed.length ? `<ul class="problems">${lr.failed.map((f) => `<li><b>${esc(f.drive)}</b>${f.letter ? ` (${esc(f.letter)}:)` : ""}: ${esc(f.error)}</li>`).join("")}</ul>Fix it (or pull that stick), then press the button again: only what is missing is redone.` : "") + `</div>` : ""}
+    ${S.host.plan_source === "auto" ? `<div class="small muted" style="margin-top:6px">Port numbers follow the order in which Windows lists the ports of a hub; they need not match the numbers printed on it. Every stick also carries its ID as volume label (visible in Explorer).</div>` : ""}</div>`;
+}
+
 function renderSetup() {
   const c = S.campaign, phase = S.run.phase;
   if (phase !== "setup") {
@@ -524,7 +585,8 @@ function renderSetup() {
   const step = (n, cls, title, body) => `<div class="step ${cls}"><div class="num">${n}</div><div class="card"><h3>${title}</h3>${body}</div></div>`;
   const nextGroup = nextId && S.drives[nextId] ? S.campaign.groups[S.drives[nextId].group] : null;
   const fits = (x) => !nextGroup || (x.total > 0 && Math.abs(x.total / (nextGroup.capacity_gb * 1e9) - 1) <= 0.15);
-  const enrolling = (S.jobs || []).some((j) => j.kind === "enroll" && (j.status === "queued" || j.status === "running"));
+  const enrolling = (S.jobs || []).some((j) => ["enroll", "enroll_all", "autoplan"].includes(j.kind) && (j.status === "queued" || j.status === "running"));
+  const selfDrives = spares.length ? spares : order.filter((id) => (S.drives[id] || {}).enrolled).slice(0, 1);
   const enrollCell = (x, i) => {
     if (!nextId) return "";
     if (!x.fs) return `<span class="small muted">no readable file system: format it by hand (exFAT) first</span>`;
@@ -548,11 +610,14 @@ function renderSetup() {
       <li>Keyboard and mouse stay on other PC ports. No test drive goes into the PC itself; the two spare drives stay unplugged except for the self-test and the post-test port checks.</li>
       <li>If Windows says “Not enough USB controller resources” while you plug in drives, move hub B to a port on another USB controller (Device Manager → View → Devices by connection), or give it a PCIe USB 3.0 card.</li>
       <li>Stick a label with the drive ID on every stick, and number the hub ports 1–10.</li></ul>
-      ${planGrid("A", nextId)}${planGrid("B", nextId)}<div class="small muted">Spares: ${spares.map(esc).join(", ")}</div>`)}
-    ${step(3, selftest && selftest.passed ? "done" : nextSpare ? "now" : "", "Enroll a spare and run the self-test", `<p class="muted">Plug in spare <b>${esc(spares[0])}</b> (any hub port), enroll it below, then run the self-test (≈ 2 minutes). Do the same with <b>${esc(spares[1])}</b>, then unplug both spares and keep them for the post-test.</p>
-      <div class="btn-row">${spares.map((s) => `<button class="btn" data-selftest="${esc(s)}" ${(S.drives[s] || {}).enrolled ? "" : "disabled"}>Self-test on ${esc(s)}</button>`).join("")}</div>
+      ${planGrid("A", nextId)}${planGrid("B", nextId)}${spares.length ? `<div class="small muted">Spares: ${spares.map(esc).join(", ")}</div>` : ""}`)}
+    ${step(3, selftest && selftest.passed ? "done" : nextSpare ? "now" : "", spares.length ? "Enroll a spare and run the self-test" : "Run the self-test", (spares.length ? `<p class="muted">Plug in spare <b>${esc(spares[0])}</b> (any hub port), enroll it below, then run the self-test (≈ 2 minutes). Do the same with <b>${esc(spares[1] || "")}</b>, then unplug both spares and keep them for the post-test.</p>
+      <div class="btn-row">${spares.map((s) => `<button class="btn" data-selftest="${esc(s)}" ${(S.drives[s] || {}).enrolled ? "" : "disabled"}>Self-test on ${esc(s)}</button>`).join("")}</div>` : `<p class="muted">Every stick is on test, so there is no spare. After the enrollment (step 4), run the self-test on one enrolled stick (≈ 2 minutes; it writes and deletes 128 MB there, which is recorded).</p>
+      <div class="btn-row">${selfDrives.length ? selfDrives.map((s) => `<button class="btn" data-selftest="${esc(s)}">Self-test on ${esc(s)}</button>`).join("") : `<span class="small muted">enroll the sticks first</span>`}</div>`) + `
       ${selftest ? `<div class="checks">${selftest.checks.map((k) => checkRow({ status: k.ok ? "ok" : k.warn_only ? "warn" : "fail", title: k.title, detail: typeof k.detail === "string" ? k.detail : JSON.stringify(k.detail) })).join("")}</div><div class="small muted">self-test on ${esc(selftest.drive)} at ${hhmm(selftest.time)}: <b>${selftest.passed ? "passed" : "FAILED"}</b></div>` : ""}`)}
-    ${step(4, nextTest ? (nextSpare ? "" : "now") : "done", "Enroll the 20 test drives, one at a time", `
+    ${step(4, nextTest ? (nextSpare ? "" : "now") : "done", "Enroll the drives", `
+      ${autoCard()}
+      ${S.host.can_auto ? `<div class="small muted" style="margin:10px 0 6px">Or by hand, one stick at a time:</div>` : ""}
       ${nextId ? `<div class="next-card"><div class="muted small">next</div><div class="big">${esc(nextId)} ${nextSlot ? `→ hub ${esc(nextSlot.hub)}, port ${nextSlot.port}` : "(spare)"}</div>
       <div class="muted small">Plug in the stick labelled <b>${esc(nextId)}</b>${nextSlot ? ` into hub ${esc(nextSlot.hub)} port ${nextSlot.port}` : ""}. Leave the enrolled drives plugged in. Enrolling <b>formats the stick</b> (exFAT, 32 KB) and writes its identity.</div></div>` : `<div class="next-card"><div class="big">All drives enrolled ✓</div></div>`}
       ${candRows}
@@ -569,11 +634,12 @@ function renderSetup() {
   $("#btn-undo").onclick = async () => { if (await confirmBox("Undo host changes", "Put back every PC setting the rig changed (sleep, USB suspend, Windows Update pause, AutoPlay, Defender exclusion, auto-resume)?", "Undo")) runJob("undo", {}, "undo"); };
   $$("[data-selftest]").forEach((b) => (b.onclick = () => runJob("selftest", { drive: b.dataset.selftest }, `self-test ${b.dataset.selftest}`)));
   $$("[data-enroll]").forEach((b) => (b.onclick = async () => {
-    if ((S.jobs || []).some((j) => j.kind === "enroll" && (j.status === "queued" || j.status === "running"))) { toast("an enrollment is still running", "err"); return; }
+    if (enrolling) { toast("an enrollment is still running", "err"); return; }
     const x = cands[+b.dataset.enroll];
     const ok = await confirmBox(`Enroll ${nextId}`, `<p>Format <b>${esc(x.letter ? x.letter + ":" : x.root)}</b> (${fmtGB(x.total)}, ${esc(x.fs || "RAW")}, label “${esc(x.label)}”, USB serial <code>${esc(x.serial)}</code>) as <b>${esc(nextId)}</b>?</p><p style="color:var(--bad)"><b>Everything on this stick will be erased.</b></p><p class="muted">Check that it is the stick labelled ${esc(nextId)}.</p>`, "Format and enroll", true);
     if (ok) { $$("[data-enroll]").forEach((e) => (e.disabled = true)); runJob("enroll", { drive: nextId, guid: x.guid, root: x.root, serial: x.serial }, `enroll ${nextId}`); }
   }));
+  if ($("#btn-auto")) $("#btn-auto").onclick = autoEnroll;
   if (S.sim) $("#btn-sim-enroll").onclick = () => runJob("sim_enroll_all", {}, "enroll all");
   $("#btn-start").onclick = () => startTest(false);  // never pass the click event as `force`
 }
@@ -608,6 +674,7 @@ function renderPost() {
       <td>${d.first_failure ? `c${d.first_failure.cycle} ${esc(d.first_failure.code)}` : ""}</td><td>${res("posttest", d.id)}</td><td>${stopped ? res("recheck", d.id) : ""}</td><td>${stopped ? portRes(d) : ""}</td>
       <td><div class="btn-row" style="margin:0">
         <button class="btn small" data-post="${esc(d.id)}" ${can ? "" : "disabled"}>Post-test check</button>
+        ${!S.campaign.spares.length && d.status === "censored" ? `<button class="btn small" data-portcheck="${esc(d.id)}" ${can ? "" : "disabled"} title="move this surviving stick into the port of a failed one first">Port check with this stick</button>` : ""}
         ${stopped ? `<button class="btn small" data-recheck="${esc(d.id)}" ${can ? "" : "disabled"}>Re-check (other port)</button>
         <button class="btn small danger" data-retire="${esc(d.id)}" ${can ? "" : "disabled"}>Retire: failed</button>
         <button class="btn small" data-works="${esc(d.id)}" ${can ? "" : "disabled"}>Works again</button>
@@ -619,7 +686,7 @@ function renderPost() {
       <li><b>Post-test check</b> of every drive on its test port (project 4.4: access the drive again; files of the last cycle are re-read for data retention; 64 MiB fresh check).</li>
       <li>Unplug the <b>censored</b> drives (they survived) to free ports.</li>
       <li>For each drive in <b>attention</b>: move it to a free port, then <b>Re-check (other port)</b>.</li>
-      <li>Put a spare into the port the drive left and press <b>Port check</b> for that spare. If the spare fails there too, the port is at fault: press <b>Port fault</b>. If the spare passes: press <b>Retire: failed</b> when the re-check failed, or <b>Works again</b> when it passed.</li>
+      <li>Put a spare (without spares: a <b>censored</b> stick, which survived) into the port the drive left and press <b>Port check</b> for that stick. If the spare fails there too, the port is at fault: press <b>Port fault</b>. If the spare passes: press <b>Retire: failed</b> when the re-check failed, or <b>Works again</b> when it passed.</li>
       <li>Never let Windows “scan and fix” or format a failed drive: the damage is the evidence.</li>
       <li>Export the data (Data &amp; control) and press <b>Finish</b>.</li></ol>
     <div class="btn-row">${S.campaign.spares.map((s) => `<button class="btn" data-portcheck="${esc(s)}" ${can ? "" : "disabled"}>Port check with ${esc(s)}</button>`).join("")}
@@ -656,7 +723,7 @@ async function renderHostEvents() {
 /* ---------- jobs feedback ------------------------------------------------------------------- */
 function watchJobs() {
   (S.jobs || []).forEach((j) => {
-    if (!seenJobs.has(j.id) || j._shown) return;
+    if (!seenJobs.has(j.id) || j._shown || j.kind === "autoplan" || j.kind === "enroll_all") return;
     if (j.status === "done") { toast(`${j.kind} ${j.args.drive || ""}: done`, "ok"); seenJobs.delete(j.id); if (tab === "setup" || tab === "post") loadSetup(); }
     if (j.status === "error") { toast(`${j.kind} ${j.args.drive || ""}: ${j.error}`, "err"); seenJobs.delete(j.id); }
   });

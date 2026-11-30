@@ -24,7 +24,8 @@ the runbook (Chinese) in [`docs/operator_guide_zh.md`](docs/operator_guide_zh.md
   data-retention check, re-check on another port and port checks with spares.
 * **Dashboard** (http://127.0.0.1:8585): both hubs with a live card per port, KPIs, live
   Kaplan–Meier curves and Weibull fits per group, hub bandwidth, events, a drawer per drive,
-  a setup wizard (host checks, self-test, guided enrollment that formats each stick) and
+  a setup wizard (host checks, self-test, one-click enrollment that reads what every
+  plugged-in stick is and where it sits, or guided enrollment one stick at a time) and
   the post-test protocol.
 * **Data**: append-only CSV/JSON Lines per drive (`data/<campaign>/drives/<ID>/`), a life
   table and an Excel workbook written at the stop, and a ZIP export.
@@ -45,7 +46,8 @@ src/flashrel/
   worker.py              one process per drive: cycles, recovery protocol, censoring, live status
   controller.py          supervisor: workers, watchdog, presence, hub events, jobs, snapshot
   server.py, web/        local dashboard (vanilla HTML/CSS/JS, no internet needed)
-  intake.py              safe enrollment (format, identity, sentinel, baseline, USB location)
+  intake.py              safe enrollment (format, identity, sentinel, baseline, USB location);
+                         automatic plan from the plugged-in sticks (group by serial/size, hub by PC port)
   posttest.py            self-test, post-test check, re-check, port check, retire
   hostops.py             Windows host checks and (undoable) fixes
   analysis.py            Kaplan-Meier, Weibull MLE with censoring, Weibayes (pure Python)
@@ -53,7 +55,7 @@ src/flashrel/
   platform/              windows (ctypes + PowerShell), posix (development), sim (simulated drives)
 launcher/                Start/Stop .bat files and README_先读我.txt of the package
 tools/                   make_assignment.py (randomized plan), build_package.py (Windows package)
-tests/                   39 tests: exFAT on run-1 dumps, engine faults, worker and controller end to end
+tests/                   67 tests: exFAT on run-1 dumps, engine faults, worker and controller end to end
 data/run1_fall2026/      the raw records of run 1 (for the pooled analysis)
 ```
 
@@ -76,5 +78,5 @@ are not measurements.
 python3 tools/build_package.py          # downloads python-3.14.10-embed-{amd64,arm64}.zip once
 ```
 
-Output: `dist/FlashRel-Rig/` and `dist/FlashRel-Rig-v2.1.1.zip`. Copy the folder to
+Output: `dist/FlashRel-Rig/` and `dist/FlashRel-Rig-v2.2.0.zip`. Copy the folder to
 `C:\FlashRel-Rig` on the test PC and double-click `Start FlashRel.bat`.

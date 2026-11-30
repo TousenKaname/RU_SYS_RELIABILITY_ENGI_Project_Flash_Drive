@@ -16,16 +16,18 @@ FlashRel Rig 2 — USB 闪存盘寿命测试（Run 2：20 个 U 盘、两个 10 
   - 每个拓展坞只有一条 USB 2.0 通道（约 40 MB/s），10 个盘共享，软件会记录每个坞的负载。
   - 如果插盘时 Windows 提示“没有足够的 USB 控制器资源”：把拓展坞 B 换到属于另一个 USB 控制器的口
     （设备管理器 → 查看 → 按连接列出设备），或加一块 PCIe USB 3.0 扩展卡给一个坞用。
-  - 给每个 U 盘贴上编号标签（A16-03…A16-12、A8-06…A8-15、S8-01、S8-02），给拓展坞的口贴 1–10 号（1 号 = 离线缆最近的口）。
+  - 所有测试盘直接插到两个拓展坞上，顺序随意（尽量每个坞 16G、8G 各一半，两个 SanDisk 一边一个）。不用先贴编号：
+    软件登记时会把编号写成每个盘的卷标（在“此电脑”里能看到），登记完再照着贴标签。
 
 三、开始
   1. 双击 “Start FlashRel.bat”，Windows 问管理员权限时点“是”。浏览器会打开仪表盘（Dashboard）。
   2. 在 Setup 页按 1–5 步走：
      ① 修 PC 设置（红/黄的项点按钮修，测试后可一键还原）
-     ② 按图把盘对应到拓展坞的口
-     ③ 先插备用盘 A8-09，登记(enroll)后点 Self-test；再登记 A8-15；然后两个备用盘拔下来留着
-     ④ 按提示一个一个插测试盘、点 “Enroll as …”（会格式化该盘！）
-     ⑤ 全部 20 个登记好后点 “Start the 120-hour test”
+     ② 把所有盘插到两个拓展坞上
+     ④ 点 “Auto-enroll all sticks”（一键登记）：软件自己认出每个盘（SanDisk 按序列号、16G/8G 按容量、
+        哪个坞按 USB 位置），先列出计划，确认后一次全部格式化并登记（会清空这些盘！）
+     ③ 点 “Self-test on …” 做一次自检（约 2 分钟）
+     ⑤ 没有红色问题后点 “Start the 120-hour test”
   3. 之后不用管它，120 小时后自动停止。可以关掉浏览器，测试照样跑；再双击 Start FlashRel.bat 就能重新打开仪表盘。
 
 四、测试期间（每天看一两次就行）
@@ -45,6 +47,6 @@ FlashRel Rig 2 — USB 闪存盘寿命测试（Run 2：20 个 U 盘、两个 10 
 English summary: copy the folder to C:\FlashRel-Rig (unblock the ZIP first), plug each
 hub (with its 12 V adapter) straight into a rear USB port of the PC, double-click
 "Start FlashRel.bat" and accept the administrator prompt, then follow the Setup tab of
-the dashboard (host checks -> spare + self-test -> enroll the 20 drives one at a time ->
-start). The test stops by itself after 120 hours. Then follow the Post-test tab and
+the dashboard (host checks -> plug every stick into the hubs -> "Auto-enroll all sticks" ->
+self-test -> start). The test stops by itself after 120 hours. Then follow the Post-test tab and
 press "Export ZIP"; send back the ZIP from exports\ or the whole data\ folder.

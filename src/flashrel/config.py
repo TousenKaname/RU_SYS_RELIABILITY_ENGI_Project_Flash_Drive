@@ -314,6 +314,17 @@ def validate(c: Campaign) -> None:
             raise ConfigError(f"prior record for unknown drive {drive}")
 
 
+def with_plan(c: Campaign, slots: list[dict[str, Any]] | tuple[Slot, ...],
+              spares: tuple[str, ...] | list[str] = ()) -> Campaign:
+    """The campaign with another hub/port plan (the plan read from the sticks that are
+    really plugged in, see ``intake.auto_plan``). Units without a slot are not tested."""
+    new_slots = tuple(s if isinstance(s, Slot) else Slot(str(s["hub"]), int(s["port"]), str(s["drive"]))
+                      for s in slots)
+    new = dataclasses.replace(c, slots=new_slots, spares=tuple(spares))
+    validate(new)
+    return new
+
+
 def load_campaign(path: str | Path) -> Campaign:
     path = Path(path)
     try:

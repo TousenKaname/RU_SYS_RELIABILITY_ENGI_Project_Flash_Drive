@@ -49,8 +49,12 @@ def _inventory_by_serial(cstore: CampaignStore) -> dict[str, dict[str, Any]]:
     return {d.get("serial", ""): d for d in inv.get("disks", []) if d.get("serial")}
 
 
-def candidates(campaign: Campaign, cstore: CampaignStore, platform: Platform) -> list[dict[str, Any]]:
-    """USB volumes that could be enrolled, with every fact the operator needs to decide."""
+def candidates(campaign: Campaign, cstore: CampaignStore, platform: Platform,
+               disks: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """USB volumes that could be enrolled, with every fact the operator needs to decide.
+
+    With ``disks`` (a fresh USB inventory) the location of each stick is taken from its
+    disk number, which also works when the sticks of a lot share one serial number."""
     enrolled = enrolled_drives(campaign, cstore)
     tokens = {i.get("token"): d for d, i in enrolled.items()}
     serials = {i.get("usb_serial"): d for d, i in enrolled.items()
@@ -67,12 +71,16 @@ def candidates(campaign: Campaign, cstore: CampaignStore, platform: Platform) ->
             enrolled_as = tokens[ident["token"]]
         elif info.serial and info.serial in serials and not vol.fs:
             enrolled_as = serials[info.serial]  # lost its file system: known by serial only
-        disk = inv.get(info.serial, {})
+        if disks is not None:
+            disk = match_disk(disks, info.disk_number, info.serial) or {}
+        else:
+            disk = inv.get(info.serial, {})
         out.append({
             "root": vol.root, "letter": vol.letter, "guid": vol.guid, "label": vol.label,
             "fs": vol.fs, "total": vol.total, "free": vol.free, "cluster": vol.cluster,
             "serial": info.serial, "vendor": info.vendor, "product": info.product,
             "removable": info.removable_media, "enrolled_as": enrolled_as,
+            "disk_number": info.disk_number, "model": disk.get("model", ""),
             "old_identity": (ident or {}).get("drive_id", "") if not enrolled_as else "",
             "hub_key": disk.get("hub_key", ""), "port_chain": disk.get("port_chain", ""),
             "removal_policy": disk.get("removal_policy"),
@@ -146,7 +154,8 @@ def _size_problems(campaign: Campaign, drive_id: str, size: int) -> list[str]:
 
 
 def enroll(campaign: Campaign, cstore: CampaignStore, platform: Platform, drive_id: str, *,
-           guid: str = "", root: str = "", serial: str = "", progress=lambda text: None) -> dict[str, Any]:
+           guid: str = "", root: str = "", serial: str = "", progress=lambda text: None,
+           disks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     vol = _find_volume(platform, guid, root)
     if vol is None:
         raise IntakeError("the selected volume is no longer present")
@@ -213,7 +222,7 @@ def enroll(campaign: Campaign, cstore: CampaignStore, platform: Platform, drive_
     if not record["exfat"].get("ok"):
         warnings.append(f"raw file-system checks off for this drive: {record['exfat'].get('error')}")
     progress("reading USB location and removal policy")
-    record.update(_device_facts(platform, platform.storage_info(vol.root) or info, warnings))
+    record.update(_device_facts(platform, platform.storage_info(vol.root) or info, warnings, disks))
     _hub_consistency(campaign, cstore, record, warnings)
     _mark_duplicate_serials(campaign, cstore, record)
     ds = cstore.drive(drive_id)
@@ -246,26 +255,35 @@ def _wait_volume(platform: Platform, before: Volume, serial: str, timeout: float
     raise IntakeError("the volume did not come back after the format")
 
 
+def _same_serial(a: str, b: str) -> bool:
+    """Windows reports one serial number through two interfaces; they may differ in case or blanks."""
+    def norm(x: str) -> str:
+        return "".join(str(x).split()).upper()
+    return norm(a) == norm(b)
+
+
 def match_disk(disks: list[dict[str, Any]], disk_number: int | None, serial: str) -> dict[str, Any] | None:
     """The inventory entry of a stick: by disk number (unique at this moment), the serial
     only as a cross-check; by serial alone only when exactly one disk carries it."""
     if disk_number is not None:
         disk = next((d for d in disks if d.get("number") == disk_number), None)
-        if disk is not None and (not serial or not disk.get("serial") or disk.get("serial") == serial):
+        if disk is not None and (not serial or not disk.get("serial") or _same_serial(disk["serial"], serial)):
             return disk
         return None
-    same = [d for d in disks if serial and d.get("serial") == serial]
+    same = [d for d in disks if serial and _same_serial(d.get("serial") or "", serial)]
     return same[0] if len(same) == 1 else None
 
 
-def _device_facts(platform: Platform, info, warnings: list[str]) -> dict[str, Any]:
+def _device_facts(platform: Platform, info, warnings: list[str],
+                  disks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     if not platform.supports_inventory:
         return {}
-    try:
-        disks = platform.inventory()
-    except Exception as exc:  # PowerShell missing or blocked: the rig still works
-        warnings.append(f"USB location unavailable: {exc}")
-        return {}
+    if disks is None:
+        try:
+            disks = platform.inventory()
+        except Exception as exc:  # PowerShell missing or blocked: the rig still works
+            warnings.append(f"USB location unavailable: {exc}")
+            return {}
     disk = match_disk(disks, info.disk_number, info.serial)
     if disk is None:
         warnings.append("this stick could not be matched in the USB inventory (location unknown; "
@@ -311,3 +329,228 @@ def _mark_duplicate_serials(campaign: Campaign, cstore: CampaignStore, record: d
             record["serial_unique"] = False
             intake["serial_unique"] = False
             atomic_write_json(cstore.dir / "drives" / other / "intake.json", intake)
+
+
+# -- automatic plan -------------------------------------------------------------------------
+# The operator plugs every stick into the hubs in any order. The rig then reads what each
+# stick is (a reused run-1 drive by its USB serial number, the brand from the device
+# strings, 16 GB or 8 GB from the size) and where it sits (which hub from the PC port the
+# hub hangs on, which port from the path through the hub), and writes the plan from that.
+
+def _chain_key(chain: str) -> tuple:
+    return tuple(int(p) if p.isdigit() else 10**6 for p in (chain or "").split(".") if p != "")
+
+
+def _classify(campaign: Campaign, cand: dict[str, Any]) -> tuple[str, str, str]:
+    """(group id, fixed drive id or "", reason when it cannot be used)."""
+    by_serial = {p.usb_serial: unit for unit, p in campaign.prior.items() if p.usb_serial}
+    serial = cand.get("serial") or ""
+    if serial and serial in by_serial:
+        unit = by_serial[serial]
+        return campaign.group_of(unit).id, unit, ""
+    if not cand.get("fs"):
+        return "", "", "Windows reads no file system on it (RAW): format it by hand (exFAT) first"
+    if not cand.get("total"):
+        return "", "", "its size cannot be read: unplug it and plug it in again"
+    text = " ".join(str(cand.get(k) or "") for k in ("vendor", "product", "model")).lower()
+    reused = {g.id for g in campaign.groups.values()
+              if g.units and all(campaign.prior.get(u) and campaign.prior[u].usb_serial for u in g.units)}
+    branded = [g for g in campaign.groups.values() if g.brand and g.brand.lower() in text]
+    for g in branded:
+        if g.id in reused:
+            return "", "", (f"a {g.brand} stick, but its USB serial number {serial or '(none)'} is not one "
+                            f"of the run-1 drives ({', '.join(g.units)})")
+    pool = [g for g in (branded or campaign.groups.values()) if g.id not in reused]
+    size = cand["total"]
+    fit = [g for g in pool if abs(size / (g.capacity_gb * 1000**3) - 1) <= SIZE_TOLERANCE]
+    if not fit:
+        want = ", ".join(sorted({f"{g.capacity_gb:g} GB" for g in pool}))
+        return "", "", f"size {size / 1e9:.2f} GB fits no group of this test ({want})"
+    return fit[0].id, "", ""
+
+
+def auto_plan(campaign: Campaign, cstore: CampaignStore, platform: Platform,
+              disks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The plan read from the sticks that are plugged in. Nothing is written."""
+    enrolled = enrolled_drives(campaign, cstore)
+    sticks: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    def skip(cand: dict[str, Any], reason: str) -> None:
+        skipped.append({k: cand.get(k) for k in ("letter", "label", "fs", "total", "serial", "vendor",
+                                                 "product", "hub_key", "port_chain", "enrolled_as")}
+                       | {"reason": reason})
+
+    for cand in candidates(campaign, cstore, platform, disks):
+        group, fixed, reason = _classify(campaign, cand)
+        if reason:
+            skip(cand, reason)
+        elif not cand.get("hub_key"):
+            skip(cand, "its USB location cannot be read (which hub it is on is unknown)")
+        elif not cand.get("port_chain"):
+            skip(cand, "it is plugged into the PC itself, not into a hub")
+        else:
+            sticks.append({**cand, "group": group, "fixed": fixed})
+
+    # Which hub: sticks on one hub share the PC port the hub hangs on. Two hubs behind one
+    # PC port (a hub inside the PC, or one hub plugged into the other) are told apart one
+    # level further down.
+    def split(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        for s in items:
+            out.setdefault(s["hub_key"], []).append(s)
+        for key in [k for k, v in out.items() if len(v) > campaign.ports_per_hub]:
+            for s in out.pop(key):
+                first, _, rest = s["port_chain"].partition(".")
+                if not rest:
+                    out.setdefault(key, []).append(s)
+                    continue
+                s["hub_key"], s["port_chain"] = f"{key}#USB({first})", rest
+                out.setdefault(s["hub_key"], []).append(s)
+        return out
+
+    by_key = split(sticks)
+    keys = sorted(by_key, key=lambda k: (-len(by_key[k]), k))
+    for key in keys[len(campaign.hubs):]:
+        for s in by_key.pop(key):
+            sticks.remove(s)
+            skip(s, f"it is not on one of the {len(campaign.hubs)} hubs with the most sticks")
+    names: dict[str, str] = {}
+    for unit, rec in enrolled.items():  # a hub keeps the name it already has
+        key = rec.get("hub_key")
+        if key in by_key and rec.get("hub") in campaign.hubs and key not in names \
+                and rec["hub"] not in names.values():
+            names[key] = rec["hub"]
+    free = [h for h in campaign.hubs if h not in names.values()]
+    for key in sorted(k for k in by_key if k not in names):
+        names[key] = free.pop(0)
+    for key, items in by_key.items():
+        if len(items) > campaign.ports_per_hub:
+            problems.append(f"{len(items)} sticks sit behind one PC port, more than the "
+                            f"{campaign.ports_per_hub} ports of a hub: plug each hub into its own PC port")
+        items.sort(key=lambda s: (_chain_key(s["port_chain"]), s["port_chain"]))
+        for port, s in enumerate(items, start=1):
+            s["hub"], s["port"] = names[key], port
+    order = {h: i for i, h in enumerate(campaign.hubs)}
+    sticks.sort(key=lambda s: (order[s["hub"]], s["port"]))
+
+    # Which ID: a reused run-1 drive has its own; a stick that is already enrolled in the
+    # right group keeps its ID; the others take the free IDs of their group in plan order.
+    taken: dict[str, dict[str, Any]] = {}
+    for s in sticks:
+        if s["fixed"]:
+            if s["fixed"] in taken:
+                problems.append(f"two sticks report the serial number of {s['fixed']}")
+            taken[s["fixed"]] = s
+            s["drive"] = s["fixed"]
+    for s in sticks:
+        old = s.get("enrolled_as")
+        if "drive" not in s and old and old not in taken and campaign.group_of(old).id == s["group"] \
+                and not (campaign.prior.get(old) and campaign.prior[old].usb_serial):
+            taken[old] = s
+            s["drive"] = old
+    for s in sticks:
+        if "drive" in s:
+            continue
+        unit = next((u for u in campaign.groups[s["group"]].units if u not in taken
+                     and not (campaign.prior.get(u) and campaign.prior[u].usb_serial)), None)
+        if unit is None:
+            problems.append(f"more {s['group']} sticks are plugged in than the "
+                            f"{len(campaign.groups[s['group']].units)} IDs of that group")
+            s["drive"] = ""
+            continue
+        taken[unit] = s
+        s["drive"] = unit
+    for s in sticks:
+        s["action"] = "keep" if s["drive"] and s.get("enrolled_as") == s["drive"] else "enroll"
+
+    mix = {h: {g: 0 for g in campaign.groups} for h in campaign.hubs}
+    for s in sticks:
+        mix[s["hub"]][s["group"]] += 1
+    for g in campaign.groups:
+        counts = [mix[h][g] for h in campaign.hubs]
+        if max(counts) - min(counts) > 1:
+            warnings.append(f"{g} sticks are not balanced between the hubs ("
+                            + ", ".join(f"hub {h}: {mix[h][g]}" for h in campaign.hubs)
+                            + "): move sticks so each hub carries the same mix, then read the sticks again")
+    if not sticks:
+        problems.append("no stick on a hub can be used")
+    if not platform.supports_format or not platform.is_admin():
+        bad = [s["drive"] for s in sticks if s["action"] == "enroll"
+               and (s.get("fs") != "exFAT" or (s.get("cluster") and s["cluster"] != 32768))]
+        if bad:
+            problems.append("no administrator rights to format: start the rig as administrator")
+    stale = sorted(u for u in enrolled if u not in taken)
+    keep = ("drive", "group", "hub", "port", "action", "letter", "label", "fs", "total", "serial",
+            "vendor", "product", "guid", "root", "hub_key", "port_chain", "enrolled_as", "old_identity")
+    return {"time": iso(), "sticks": [{k: s.get(k) for k in keep} for s in sticks], "skipped": skipped,
+            "problems": problems, "warnings": warnings, "stale": stale,
+            "hubs": {names[k]: {"hub_key": k, "sticks": len(v), "mix": mix[names[k]]}
+                     for k, v in by_key.items()},
+            "slots": [{"hub": s["hub"], "port": s["port"], "drive": s["drive"]} for s in sticks if s["drive"]]}
+
+
+def plan_signature(plan: dict[str, Any]) -> list[list[str]]:
+    """What the operator confirmed: which volume becomes which drive, and how."""
+    return sorted([s["guid"] or s["root"], s["drive"], s["action"]] for s in plan["sticks"])
+
+
+def discard(cstore: CampaignStore, unit: str) -> None:
+    """Put the records of an enrollment that no longer holds aside (before the start only)."""
+    import shutil
+    import time
+
+    src = cstore.dir / "drives" / unit
+    if not src.is_dir():
+        return
+    dst = cstore.dir / "discarded" / f"{unit}-{time.strftime('%Y%m%d-%H%M%S')}"
+    dst.parent.mkdir(exist_ok=True)
+    n = 1
+    while dst.exists():
+        n += 1
+        dst = dst.with_name(f"{dst.name}-{n}")
+    shutil.move(str(src), str(dst))
+
+
+def enroll_all(campaign: Campaign, cstore: CampaignStore, platform: Platform, plan: dict[str, Any],
+               disks: list[dict[str, Any]], progress=lambda text: None) -> dict[str, Any]:
+    """Carry out ``plan`` (``campaign`` already carries its slots). One stick that fails
+    does not stop the others; running it again retries only what is missing."""
+    for unit in plan["stale"]:
+        discard(cstore, unit)
+    kept, done, failed = [], [], []
+    todo = [s for s in plan["sticks"] if s["drive"]]
+    for s in todo:
+        if s["action"] != "keep":
+            if read_json(cstore.dir / "drives" / s["drive"] / "intake.json"):
+                discard(cstore, s["drive"])  # its ID goes to another stick now
+            continue
+        path = cstore.dir / "drives" / s["drive"] / "intake.json"
+        rec = read_json(path) or {}
+        where = {"hub": s["hub"], "port": s["port"], "hub_key": s["hub_key"], "port_chain": s["port_chain"],
+                 "role": campaign.role(s["drive"])}
+        if any(rec.get(k) != v for k, v in where.items()):
+            rec.update(where)
+            atomic_write_json(path, rec)
+            cstore.drive(s["drive"]).event("enrolled", 0, role=rec["role"], hub=s["hub"], port=s["port"],
+                                           hub_key=s["hub_key"], note="plan read again")
+        kept.append(s["drive"])
+    new = [s for s in todo if s["action"] != "keep"]
+    for i, s in enumerate(new, start=1):
+        where = f"{s['drive']} (hub {s['hub']} port {s['port']}" + (f", {s['letter']}:)" if s["letter"] else ")")
+        try:
+            rec = enroll(campaign, cstore, platform, s["drive"], guid=s["guid"], root=s["root"],
+                         serial=s["serial"] or "", disks=disks,
+                         progress=lambda text, where=where, i=i: progress(f"{i}/{len(new)} {where}: {text}"))
+            done.append(s["drive"])
+            if rec.get("hub_key") and (rec["hub_key"], rec.get("port_chain")) != (s["hub_key"], s["port_chain"]):
+                rec.update(hub_key=s["hub_key"], port_chain=s["port_chain"])  # two hubs behind one PC port
+                atomic_write_json(cstore.dir / "drives" / s["drive"] / "intake.json", rec)
+        except Exception as exc:  # the next stick still gets its turn
+            failed.append({"drive": s["drive"], "letter": s["letter"], "error": str(exc)[:400]})
+    cstore.operator("enroll_all", enrolled=done, kept=kept, failed=[f["drive"] for f in failed],
+                    discarded=plan["stale"])
+    return {"enrolled": done, "kept": kept, "failed": failed, "skipped": plan["skipped"],
+            "warnings": plan["warnings"], "hubs": plan["hubs"], "discarded": plan["stale"]}

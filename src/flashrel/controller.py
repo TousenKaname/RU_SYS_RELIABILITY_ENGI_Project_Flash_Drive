@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from flashrel import __version__, analysis, export, hostops, intake, posttest
-from flashrel.config import Campaign, for_simulation, load_campaign
+from flashrel.config import Campaign, ConfigError, for_simulation, load_campaign, with_plan
 from flashrel.cycle import ErrorRecord
 from flashrel.failure import FINAL, Dose, DriveState, Status, life_record
 from flashrel.platform import Platform
@@ -48,6 +48,7 @@ HUB_WRITE_S = 60.0
 TEMPERATURE_S = 600.0
 RESTART_DELAYS = (10, 30, 60, 120, 300)
 GROUP_COLORS = {"A16": "#14b8a6", "A8": "#8b5cf6", "S8": "#f59e0b"}
+ENROLL_KINDS = ("enroll", "enroll_all", "autoplan")  # one at a time: each may format sticks
 
 
 class AlreadyRunning(RuntimeError):
@@ -122,6 +123,9 @@ class Controller:
 
             assert isinstance(platform, SimPlatform)
             platform.create_rig(self.campaign, seed=self.campaign.seed)
+        self.plan_info: dict[str, Any] = {}
+        if self.run.get("phase") in (None, "setup"):
+            self._load_plan()
         self.token = secrets.token_urlsafe(18)
         self.url = ""
         self.procs: dict[str, Proc] = {d: Proc(d) for d in self.campaign.test_drives()}
@@ -147,6 +151,41 @@ class Controller:
         self._last_wall, self._last_mono = time.time(), time.monotonic()
         self._started_mono = time.monotonic()
         self._resume_at = 0.0
+
+    # -- the plan read from the sticks (before the start only) ------------------------------
+    def _load_plan(self) -> None:
+        saved = read_json(self.cstore.dir / "plan.json") or {}
+        if not saved.get("slots"):
+            return
+        try:
+            self.campaign = with_plan(self.campaign, saved["slots"], saved.get("spares", ()))
+            self.plan_info = saved
+        except (ConfigError, KeyError, TypeError, ValueError) as exc:
+            self._log(f"plan.json ignored: {exc}")
+
+    def _apply_plan(self, plan: dict[str, Any]) -> None:
+        """Take the slots of an automatic plan as the design of this test."""
+        with self.lock_state:
+            if self.run.get("phase") != "setup":
+                raise RuntimeError("the plan can only change before the test starts")
+            self.campaign = with_plan(self.campaign, plan["slots"], ())
+            self.plan_info = {"time": iso(), "source": "auto", "slots": plan["slots"], "spares": [],
+                              "hubs": plan["hubs"], "warnings": plan["warnings"]}
+            atomic_write_json(self.cstore.dir / "plan.json", self.plan_info)
+            self.procs = {d: Proc(d) for d in self.campaign.test_drives()}
+            self._t["snapshot"] = 0.0
+        self.cstore.host_event("plan", source="auto", slots=len(plan["slots"]), hubs=plan["hubs"],
+                               warnings=plan["warnings"])
+
+    def _auto_plan(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if not self.platform.supports_inventory:
+            raise RuntimeError("reading the USB location of the sticks needs the Windows rig")
+        try:
+            self._refresh_inventory()
+        except Exception as exc:
+            raise RuntimeError(f"the USB inventory failed, so the hubs cannot be told apart: {exc}") from None
+        disks = self.inventory["disks"]
+        return intake.auto_plan(self.campaign, self.cstore, self.platform, disks), disks
 
     # ======================================================================================
     # lifecycle
@@ -611,7 +650,7 @@ class Controller:
                   if d in enrolled and not self.presence.get("drives", {}).get(d, {}).get("present")]
         if absent:
             problems.append(f"not plugged in: {', '.join(absent)}")
-        if any(j.status in ("queued", "running") and j.kind == "enroll" for j in self.jobs):
+        if any(j.status in ("queued", "running") and j.kind in ENROLL_KINDS for j in self.jobs):
             problems.append("an enrollment is still running")
         keys: dict[str, set[str]] = {}
         policies = set()
@@ -635,9 +674,10 @@ class Controller:
         for chk in self.checks:
             if chk.get("status") == "fail":
                 warnings.append(f"host check failed: {chk['title']} ({chk['detail']})")
+        warnings.extend(self.plan_info.get("warnings") or [])
         selftest = read_json(self.cstore.host_dir / "selftest.json")
         if not selftest or not selftest.get("passed"):
-            warnings.append("the self-test on a spare drive has not passed yet")
+            warnings.append("the self-test has not passed yet")
         return {"ready": not problems, "problems": problems, "warnings": warnings}
 
     def start_test(self, force: bool = False) -> dict[str, Any]:
@@ -733,7 +773,8 @@ class Controller:
     def submit(self, kind: str, args: dict[str, Any]) -> dict[str, Any]:
         job = Job(id=secrets.token_hex(4), kind=kind, args=args)
         with self.lock_state:
-            if kind == "enroll" and any(j.kind == "enroll" and j.status in ("queued", "running") for j in self.jobs):
+            if kind in ENROLL_KINDS and any(j.kind in ENROLL_KINDS and j.status in ("queued", "running")
+                                            for j in self.jobs):
                 # One stick at a time: a second click while a format runs would format
                 # another stick under the same drive ID.
                 raise JobRefused("an enrollment is still running: wait for it to finish")
@@ -770,6 +811,27 @@ class Controller:
                                                    root=a.get("root", ""), serial=a.get("serial", ""),
                                                    progress=progress).items()
                     if k in ("drive_id", "usb_serial", "usable_bytes", "warnings", "hub_key", "removal_policy")}
+        if job.kind == "autoplan":
+            if phase != "setup":
+                raise RuntimeError("drives can only be enrolled before the test starts")
+            progress("reading every USB stick and where it is plugged in")
+            plan, _disks = self._auto_plan()
+            return plan
+        if job.kind == "enroll_all":
+            if phase != "setup":
+                raise RuntimeError("drives can only be enrolled before the test starts")
+            progress("reading every USB stick and where it is plugged in")
+            plan, disks = self._auto_plan()
+            if plan["problems"]:
+                raise RuntimeError("; ".join(plan["problems"]))
+            if a.get("expect") is not None and \
+                    sorted(map(list, a["expect"])) != intake.plan_signature(plan):
+                raise RuntimeError("the sticks changed since you confirmed (one was plugged in, pulled "
+                                   "or moved): read them again")
+            self._apply_plan(plan)
+            result = intake.enroll_all(self.campaign, cs, p, plan, disks, progress=progress)
+            self._update_presence()
+            return result
         if job.kind == "selftest":
             return posttest.selftest(c, cs, p, a["drive"], progress=progress)
         if job.kind in ("posttest", "recheck"):
@@ -1038,6 +1100,7 @@ class Controller:
                 "usable_bytes": usable, "removal_policy": rec.get("removal_policy"),
                 "raw_checks": bool((rec.get("exfat") or {}).get("ok")), "moved": moved,
                 "usb_serial": rec.get("usb_serial", ""), "warnings": rec.get("warnings", []),
+                "port_chain": rec.get("port_chain", ""),
                 "slow": state.get("slow_flagged") or [], "quarantined": state.get("quarantined") or [],
             }
             drives[unit] = entry
@@ -1092,7 +1155,9 @@ class Controller:
                      "os": host_info.get("os_caption") or host_info.get("os", ""),
                      "cpu": host_info.get("cpu", ""), "python": host_info.get("python", ""),
                      "checks": self.checks, "hub_keys": hub_keys,
-                     "inventory_time": (self.inventory or {}).get("time")},
+                     "inventory_time": (self.inventory or {}).get("time"),
+                     "plan_source": self.plan_info.get("source", "config"),
+                     "can_auto": bool(self.platform.supports_inventory)},
             "kpi": {"test_drives": len(c.test_drives()), "by_status": dict(kpi), "cycles_total": cycles_total,
                     "failed_cycles": failed_cycles, "tb_written": round(tb_w, 3), "tb_read": round(tb_r, 3),
                     "failures_by_group": fails_by_group},
