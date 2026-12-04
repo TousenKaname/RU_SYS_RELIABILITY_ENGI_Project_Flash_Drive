@@ -57,7 +57,9 @@ launcher/                Start/Stop .bat files and README_先读我.txt of the p
 tools/                   make_assignment.py (randomized plan), build_package.py (Windows package),
                          make_results.py (numbers, tables, figures of the final report from
                          data/run2_fall2026b and run 1; writes ../Project/results2/),
-                         report_figures.py (the report figures in one IEEE style, Times 8 pt)
+                         report_figures.py (the report figures in one IEEE style, Times 8 pt),
+                         make_results_run2.py + report_figures_run2.py (the final report from the
+                         complete run-2 records in data/run2_fall2026b_new; writes ../Project/results3/)
 tests/                   67 tests: exFAT on run-1 dumps, engine faults, worker and controller end to end
 data/run1_fall2026/      the raw records of run 1 (for the pooled analysis)
 ```

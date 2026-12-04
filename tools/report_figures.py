@@ -187,7 +187,7 @@ def fig_cycle(out: Path) -> None:
     eol = (fail[0], fail[1])
     att = (recov[0], recov[1])
     _box(ax, eol[0], y3, eol[1], h3, "End of life", fc="#F6DCD6", ec=FAIL)
-    _box(ax, att[0], y3, att[1], h3, "Attention: post-test protocol", fc="white", ec=FAIL)
+    _box(ax, att[0], y3, att[1], h3, "Attention: re-check on another port", fc="white", ec=FAIL)
     _box(ax, 5.15, y3, 1.95, h3, "Hub or host fault (F5): three drives\nof one hub lost in 30 s, not counted",
          fc="white", ec=GRAY, fs=7.2)
     # arrows of the failure path
